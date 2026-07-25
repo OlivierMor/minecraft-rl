@@ -35,7 +35,8 @@ struct TruncSink {
 
 class VecEnv {
 public:
-    VecEnv(const Config& cfg, int numEnvs, uint64_t seed, WorkerPool& pool);
+    VecEnv(const Config& cfg, int numEnvs, uint64_t seed, WorkerPool& pool,
+           int chunk = 8);
 
     void setPartition(int mirror, int poolEnvs, int scripted, int poolGroups);
 
@@ -59,9 +60,12 @@ public:
     void buildObs(float* learnerOut, float* oppOut, float* criticOut,
                   int e0 = 0, int e1 = -1);
 
-
     void step(const int32_t* actions, float* rewardOut, uint8_t* doneOut,
               TruncSink* trunc, int tStep, int e0 = 0, int e1 = -1);
+
+    void stepAndBuildObs(const int32_t* actions, float* rewardOut, uint8_t* doneOut,
+                         TruncSink* trunc, int tStep, float* learnerOut, float* oppOut,
+                         float* criticOut, int e0, int e1);
 
     void stepSerial(const int32_t* actions, float* rewardOut, uint8_t* doneOut,
                     TruncSink* trunc, int tStep);
@@ -69,7 +73,9 @@ public:
     std::vector<EpisodeStat> drainStats();
 
     Env& env(int i) { return *envs_[(size_t)i]; }
-    std::vector<std::pair<std::string, double>> rewardStats();
+
+    const std::vector<std::string>& rewardStatNames() const { return rewardStatNames_; }
+    void rewardStats(std::vector<double>& out);
     void onUpdate(long update) {
         for (auto& e : envs_) e->rewardFn().onUpdate(update);
     }
@@ -77,6 +83,15 @@ public:
 private:
     void stepRange(int e0, int e1, const int32_t* actions, float* rewardOut,
                    uint8_t* doneOut, TruncSink* trunc, int tStep, int worker);
+    void obsRange(int e0, int e1, float* learnerOut, float* oppOut, float* criticOut);
+
+    template <class Body>
+    void runPartitioned(int e0, int e1, Body&& body);
+
+    struct alignas(64) Cursor {
+        std::atomic<int> next{0};
+        int end = 0;
+    };
 
     std::vector<std::unique_ptr<Env>> envs_;
     std::vector<mc::SimpleBot> bots_;
@@ -85,6 +100,9 @@ private:
     std::vector<int> groupStart_, groupEnd_;
     std::vector<int16_t> groupOfEnv_;
     std::vector<std::vector<EpisodeStat>> workerStats_;
+    std::vector<Cursor> cursors_;
+    int chunk_ = 8;
+    std::vector<std::string> rewardStatNames_;
     int obsDim_ = 0, criticObsDim_ = 0;
     ActionSpec spec_;
 };

@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIBTORCH_URL="${LIBTORCH_URL:-https://download.pytorch.org/libtorch/cu124/libtorch-cxx11-abi-shared-with-deps-2.5.1%2Bcu124.zip}"
+LIBTORCH_URL="${LIBTORCH_URL:-https://download.pytorch.org/libtorch/cu128/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcu128.zip}"
 
 echo "== network preflight =="
 if ! getent hosts download.pytorch.org >/dev/null 2>&1; then
@@ -37,6 +37,10 @@ echo "== build (sim + rl + tools, -march=native) =="
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMCRL_NATIVE=ON \
       -DCMAKE_PREFIX_PATH="$(pwd)/third_party/libtorch"
 cmake --build build -j"$(nproc)"
+
+echo "== checks =="
+./build/simcheck configs/sword.toml 256 2000 2>&1 | tail -2
+./build/veccheck configs/sword.toml 384 250 2>&1 | tail -1
 
 echo "== dashboard =="
 mkdir -p runs

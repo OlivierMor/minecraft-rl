@@ -44,12 +44,11 @@ public:
     int size() const override;
     void reset(const mc::Sim& sim, int player) override;
     void build(const mc::Sim& sim, int player, const mc::Input& lastAction,
-               float* out) override;
+               const float* actorObs, float* out) override;
 
     static constexpr int TRUTH_FLOATS = 17;
 
 private:
-    StandardObs fair_[2];
     float hitNorm_;
 };
 

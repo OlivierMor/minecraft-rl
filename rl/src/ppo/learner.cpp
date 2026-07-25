@@ -2,18 +2,11 @@
 
 #include <cstdio>
 
-#if __has_include(<ATen/autocast_mode.h>)
-#include <ATen/autocast_mode.h>
-#define MCRL_HAS_AUTOCAST 1
-#else
-#define MCRL_HAS_AUTOCAST 0
-#endif
-
 #include "model/distributions.h"
 
 namespace rl {
 
-PPOParams PPOParams::fromConfig(const Config& cfg) {
+PPOParams PPOParams::fromConfig(const Config& cfg, int minibatchDefault) {
     PPOParams p;
     p.gamma = (float)cfg.num("ppo.gamma", 0.99);
     p.lam = (float)cfg.num("ppo.lam", 0.95);
@@ -25,7 +18,7 @@ PPOParams PPOParams::fromConfig(const Config& cfg) {
     p.dualClip = (float)cfg.num("ppo.dual_clip", 3.0);
     p.logitL2 = (float)cfg.num("ppo.logit_l2", 0.001);
     p.epochs = (int)cfg.num("ppo.epochs", 3);
-    p.minibatch = (int)cfg.num("ppo.minibatch", 65536);
+    p.minibatch = (int)cfg.num("ppo.minibatch", minibatchDefault);
     p.normAdv = cfg.boolean("ppo.norm_adv", true);
     p.lr = (float)cfg.num("ppo.lr", 3e-4);
     p.entCoef = (float)cfg.num("ppo.entropy", 0.01);
@@ -55,8 +48,11 @@ void Learner::setLr(double lr) {
 PPOStats Learner::update(Rollout& roll, const torch::Tensor& advIn, const torch::Tensor& retIn,
                          const PPOParams& p) {
     const int64_t B = (int64_t)roll.T * roll.A;
-    torch::Tensor obs = roll.obs.view({B, roll.obsDim});
-    torch::Tensor cobs = hasCritic_ ? roll.cobs.view({B, roll.criticObsDim}) : torch::Tensor();
+    const bool obsResident = roll.onDevice() && device_.is_cuda();
+    torch::Tensor obs = (obsResident ? roll.obsDev : roll.obs).view({B, roll.obsDim});
+    torch::Tensor cobs = hasCritic_
+        ? (obsResident ? roll.cobsDev : roll.cobs).view({B, roll.criticObsDim})
+        : torch::Tensor();
     torch::Tensor act = roll.actions.view({B, roll.numBranches});
     torch::Tensor oldLogp = roll.logp.view({B});
     torch::Tensor oldVal = roll.value.view({B});
@@ -66,11 +62,17 @@ PPOStats Learner::update(Rollout& roll, const torch::Tensor& advIn, const torch:
     if (p.normAdv) adv = (adv - adv.mean()) / (adv.std() + 1e-8);
 
     bool onDevice = false;
+    const torch::ScalarType dt = bf16_ ? torch::kBFloat16 : torch::kFloat32;
     if (gpuBatch_ && device_.is_cuda()) {
         try {
-            auto batchDt = bf16_ ? torch::kBFloat16 : torch::kFloat32;
-            torch::Tensor obsD = obs.to(device_, batchDt, true);
-            torch::Tensor cobsD = hasCritic_ ? cobs.to(device_, batchDt, true) : torch::Tensor();
+            torch::Tensor obsD = obsResident ? obs : obs.to(device_, true);
+            torch::Tensor cobsD = hasCritic_
+                ? (obsResident ? cobs : cobs.to(device_, true))
+                : torch::Tensor();
+            if (!obsResident && dt != torch::kFloat32) {
+                obsD = obsD.to(dt);
+                if (hasCritic_) cobsD = cobsD.to(dt);
+            }
             torch::Tensor actD = act.to(device_, true);
             torch::Tensor lpD = oldLogp.to(device_, true);
             torch::Tensor ovD = oldVal.to(device_, true);
@@ -113,28 +115,14 @@ PPOStats Learner::update(Rollout& roll, const torch::Tensor& advIn, const torch:
             torch::Tensor ad = take(adv);
             torch::Tensor rt = take(ret);
 
-#if MCRL_HAS_AUTOCAST
-            if (bf16_) {
-                at::autocast::set_autocast_enabled(at::kCUDA, true);
-                at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
-            }
-#endif
             torch::Tensor logits, val;
             if (hasCritic_) {
                 torch::Tensor co = take(cobs);
-                logits = policy_->logitsOnly(o);
-                val = critic_->forward(co);
+                logits = policy_->logitsOnly(o, dt);
+                val = critic_->forward(co, dt);
             } else {
-                std::tie(logits, val) = policy_->forward(o);
+                std::tie(logits, val) = policy_->forward(o, dt);
             }
-            logits = logits.to(torch::kFloat32);
-            val = val.to(torch::kFloat32);
-#if MCRL_HAS_AUTOCAST
-            if (bf16_) {
-                at::autocast::clear_cache();
-                at::autocast::set_autocast_enabled(at::kCUDA, false);
-            }
-#endif
             auto [newLogp, entropy] = logProbEntropy(logits, policy_->spec, a.to(torch::kInt64));
             if (st.entBranch.empty()) st.entBranch = branchEntropies(logits, policy_->spec);
 

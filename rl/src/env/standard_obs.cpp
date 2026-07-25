@@ -1,9 +1,10 @@
 #include "env/standard_obs.h"
 
+#include <cassert>
 #include <cmath>
+#include <cstring>
 
 namespace rl {
-
 
 namespace {
 
@@ -181,23 +182,24 @@ void StandardObs::build(const mc::ClientSim& view, const mc::Input& la,
     }
 }
 
-
-StandardCriticObs::StandardCriticObs(const Config& cfg)
-    : fair_{StandardObs(cfg, 0), StandardObs(cfg, 1)} {
+StandardCriticObs::StandardCriticObs(const Config& cfg) {
     hitNorm_ = (float)cfg.num("standard_obs.hit_norm", cfg.num("terminal.first_to_hits.hits", 50));
     if (hitNorm_ <= 0) hitNorm_ = 50;
 }
 
-int StandardCriticObs::size() const { return fair_[0].size() + TRUTH_FLOATS; }
+int StandardCriticObs::size() const { return StandardObs::SIZE + TRUTH_FLOATS; }
 
 void StandardCriticObs::reset(const mc::Sim& sim, int player) {
-    fair_[player].reset(sim.client[player]);
+    (void)sim;
+    (void)player;
 }
 
 void StandardCriticObs::build(const mc::Sim& sim, int player, const mc::Input& la,
-                              float* out) {
-    fair_[player].build(sim.client[player], la, sim.tickCount, sim.pingMs(player), out);
-    float* o = out + fair_[player].size();
+                              const float* actorObs, float* out) {
+    (void)la;
+    assert(actorObs && "StandardCriticObs::build requires this player's actor obs");
+    std::memcpy(out, actorObs, (size_t)StandardObs::SIZE * sizeof(float));
+    float* o = out + StandardObs::SIZE;
     const mc::Player& me = sim.client[player].self;
     const mc::Player& op = sim.client[1 - player].self;
     int k = 0;
@@ -224,6 +226,5 @@ void StandardCriticObs::build(const mc::Sim& sim, int player, const mc::Input& l
     o[k++] = sim.sv[player].ent.health / 20.0f;
     o[k++] = sim.sv[1 - player].ent.health / 20.0f;
 }
-
 
 }

@@ -16,3 +16,4 @@ __pycache__/
 *.rlw
 *.pt
 *.ckpt
+third_party/

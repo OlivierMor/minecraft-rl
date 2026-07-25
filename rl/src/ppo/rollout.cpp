@@ -1,10 +1,15 @@
 #include "ppo/rollout.h"
 
+#include <ATen/Parallel.h>
+
+#include <vector>
+
 namespace rl {
 
 Rollout::Rollout(int T_, int A_, int obsDim_, int criticObsDim_, int numBranches_,
                  bool pinMemory)
-    : T(T_), A(A_), obsDim(obsDim_), criticObsDim(criticObsDim_), numBranches(numBranches_) {
+    : T(T_), A(A_), obsDim(obsDim_), criticObsDim(criticObsDim_), numBranches(numBranches_),
+      pinned(pinMemory) {
     auto f32 = torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(pinMemory);
     auto i32 = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(pinMemory);
     obs = torch::zeros({T, A, obsDim}, f32);
@@ -27,6 +32,12 @@ Rollout::Rollout(int T_, int A_, int obsDim_, int criticObsDim_, int numBranches
     sink.cap = cap;
 }
 
+void Rollout::allocDevice(torch::Device device, torch::ScalarType dt) {
+    auto opts = torch::TensorOptions().dtype(dt).device(device);
+    obsDev = torch::zeros({T, A, obsDim}, opts);
+    if (criticObsDim > 0) cobsDev = torch::zeros({T, A, criticObsDim}, opts);
+}
+
 void Rollout::beginRollout() {
     sink.n.store(0, std::memory_order_relaxed);
     sink.dropped.store(0, std::memory_order_relaxed);
@@ -44,24 +55,38 @@ std::pair<torch::Tensor, torch::Tensor> Rollout::computeGAE(const torch::Tensor&
         for (int k = 0; k < nTrunc; ++k) rw[tt[k]][ag[k]] += gamma * tv[k];
     }
 
-    torch::Tensor adv = torch::zeros({T, A}, torch::kFloat32);
-    auto advA = adv.accessor<float, 2>();
-    auto rw = reward.accessor<float, 2>();
-    auto va = value.accessor<float, 2>();
-    auto dn = done.accessor<uint8_t, 2>();
-    auto lv = lastValue.accessor<float, 1>();
+    auto f32 = torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(pinned);
+    torch::Tensor adv = torch::empty({T, A}, f32);
+    torch::Tensor ret = torch::empty({T, A}, f32);
+    float* advP = adv.data_ptr<float>();
+    float* retP = ret.data_ptr<float>();
+    const float* rwP = reward.data_ptr<float>();
+    const float* vaP = value.data_ptr<float>();
+    const uint8_t* dnP = done.data_ptr<uint8_t>();
+    const float* lvP = lastValue.data_ptr<float>();
 
-    std::vector<float> running((size_t)A, 0.0f);
-    for (int t = T - 1; t >= 0; --t) {
-        for (int a = 0; a < A; ++a) {
-            float nonterm = dn[t][a] ? 0.0f : 1.0f;
-            float nextV = t == T - 1 ? lv[a] : va[t + 1][a];
-            float delta = rw[t][a] + gamma * nonterm * nextV - va[t][a];
-            running[(size_t)a] = delta + gamma * lam * nonterm * running[(size_t)a];
-            advA[t][a] = running[(size_t)a];
+    at::parallel_for(0, A, 512, [&](int64_t a0, int64_t a1) {
+        const int64_t width = a1 - a0;
+        std::vector<float> running((size_t)width, 0.0f);
+        for (int t = T - 1; t >= 0; --t) {
+            const float* rwT = rwP + (size_t)t * A;
+            const float* vaT = vaP + (size_t)t * A;
+            const float* vaNext = t == T - 1 ? lvP : vaP + (size_t)(t + 1) * A;
+            const uint8_t* dnT = dnP + (size_t)t * A;
+            float* advT = advP + (size_t)t * A;
+            float* retT = retP + (size_t)t * A;
+            for (int64_t a = a0; a < a1; ++a) {
+                float nonterm = dnT[a] ? 0.0f : 1.0f;
+                float delta = rwT[a] + gamma * nonterm * vaNext[a] - vaT[a];
+                float& run = running[(size_t)(a - a0)];
+                run = delta + gamma * lam * nonterm * run;
+                advT[a] = run;
+                retT[a] = run + vaT[a];
+            }
         }
-    }
-    return {adv, adv + value};
+    });
+
+    return {adv, ret};
 }
 
 }

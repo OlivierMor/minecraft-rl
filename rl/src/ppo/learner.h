@@ -23,7 +23,7 @@ struct PPOParams {
     float lr;
     float entCoef;
 
-    static PPOParams fromConfig(const Config& cfg);
+    static PPOParams fromConfig(const Config& cfg, int minibatchDefault);
 };
 
 class Learner {

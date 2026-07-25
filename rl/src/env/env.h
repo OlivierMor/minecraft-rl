@@ -34,8 +34,8 @@ public:
         comp_.obs[side]->build(sim.client[side], lastInput[side], sim.tickCount,
                                sim.pingMs(side), out);
     }
-    void buildCriticObs(int side, float* out) {
-        comp_.criticObs->build(sim, side, lastInput[side], out);
+    void buildCriticObs(int side, const float* actorObs, float* out) {
+        comp_.criticObs->build(sim, side, lastInput[side], actorObs, out);
     }
     mc::Input parseAction(int side, const int32_t* branches) {
         return comp_.parser[side]->parse(branches);

@@ -27,6 +27,7 @@ add_library(rlcore STATIC
     src/selfplay/elo.cpp
     src/selfplay/match.cpp
     src/runtime/checkpoint.cpp
+    src/runtime/autotune.cpp
     src/runtime/logger.cpp
 )
 target_include_directories(rlcore PUBLIC src)

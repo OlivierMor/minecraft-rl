@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-#include <deque>
+#include <stdexcept>
 
 namespace mc1218 {
 
@@ -41,7 +41,6 @@ struct Pkt {
     int16_t dx = 0, dy = 0, dz = 0;
     int8_t byaw = 0, bpitch = 0;
 
-
     bool aboutSelf = false;
     int16_t mx = 0, my = 0, mz = 0;
 
@@ -61,33 +60,45 @@ struct Pkt {
 
 class Channel {
 public:
+    static constexpr int CAP = 32;
+
     void send(int now, int delayTicks, const Pkt& p) {
         int at = now + delayTicks;
         if (at < lastAt_) at = lastAt_;
         lastAt_ = at;
-        q_.push_back({at, p});
+        if (n_ >= CAP) throw std::runtime_error("mc1218::Channel: in-flight overflow");
+        int slot = head_ + n_;
+        if (slot >= CAP) slot -= CAP;
+        q_[slot].at = at;
+        q_[slot].pkt = p;
+        ++n_;
     }
 
     template <class F>
     void drain(int now, F&& handle) {
-        while (!q_.empty() && q_.front().at <= now) {
-            Pkt p = q_.front().pkt;
-            q_.pop_front();
+        while (n_ > 0 && q_[head_].at <= now) {
+            Pkt p = q_[head_].pkt;
+            if (++head_ >= CAP) head_ = 0;
+            --n_;
             handle(p);
         }
     }
 
     void clear() {
-        q_.clear();
+        head_ = 0;
+        n_ = 0;
         lastAt_ = 0;
     }
 
-    size_t pending() const { return q_.size(); }
+    size_t pending() const { return (size_t)n_; }
 
 private:
-    struct Item { int at; Pkt pkt; };
-    std::deque<Item> q_;
-    int lastAt_ = 0;
+    struct Item {
+        int at = 0;
+        Pkt pkt;
+    };
+    Item q_[CAP];
+    int head_ = 0, n_ = 0, lastAt_ = 0;
 };
 
 }

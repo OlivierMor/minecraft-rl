@@ -26,7 +26,7 @@ and no game client involved anywhere.
 |---|---|
 | `sim/` | Headless combat sim — player physics, item/attack rules, hit registration, network delay model, scripted reference bot |
 | `rl/` | Environment plumbing, observation/action/reward components, PPO learner, self-play pool with PFSP opponent sampling and Elo tracking |
-| `apps/` | Executables: `train`, `export_policy`, `play`, `watch` |
+| `apps/` | Executables: `train`, `export_policy`, `play`, `watch`, `simcheck`, `veccheck` |
 | `viewer/` | raylib renderer used by `play` and `watch` |
 | `cloud/` | One-shot GPU-box provisioning script and a training dashboard |
 | `configs/` | Training configs (TOML) |
@@ -42,6 +42,10 @@ Requires a C++17 compiler, CMake ≥ 3.18, and
 [LibTorch](https://pytorch.org/get-started/locally/) (CUDA build for training,
 CPU build is fine for the viewers). raylib is optional — without it, `play`
 and `watch` are skipped and the rest still builds.
+
+On Blackwell cards (RTX 50-series, `sm_120`) use a **cu128 / LibTorch 2.7.1 or
+newer** build. Older builds link and run right up to the first GPU op, then fail
+with `no kernel image is available for execution on the device`.
 
 ```bash
 # LibTorch goes in third_party/libtorch (or point CMAKE_PREFIX_PATH elsewhere)
@@ -65,11 +69,74 @@ Checkpoints, logs and metrics land in `runs/<run.name>/`. Serving that
 directory over HTTP and opening `cloud/dashboard.html` gives live curves for
 reward components, Elo, KL, entropy and throughput.
 
-The default config trains 24576 parallel environments against a self-play
-pool: a fraction of matches are mirror games, a decaying fraction are against
-the scripted bot, and the rest are drawn from a capped pool of past
+The default config trains a large batch of parallel environments against a
+self-play pool: a fraction of matches are mirror games, a decaying fraction are
+against the scripted bot, and the rest are drawn from a capped pool of past
 checkpoints weighted by PFSP so the policy keeps facing opponents it does not
 already beat.
+
+### Machine settings are derived, not configured
+
+The config carries no machine-dependent numbers. At startup `train` measures the
+box — physical cores, cgroup CPU quota, last-level cache groups, L2 per core, RAM
+(honouring cgroup limits), VRAM, and the per-environment memory footprint from a
+short probe — and derives:
+
+| Derived | From |
+|---|---|
+| `run.workers`, `run.torch_threads` | physical cores, capped by the cgroup CPU quota |
+| `env.num_envs`, steps per update | worker count, clamped so env state plus rollout buffers fit RAM |
+| `ppo.minibatch` | free VRAM (or RAM when training on CPU) |
+| `collect.chunk` | L2 per core divided by the measured per-env footprint |
+| `collect.cuda_graph`, `collect.device_rollout`, `bf16` | whether CUDA is present and VRAM is spare |
+
+Every choice is printed at startup. Anything you set explicitly in the config
+wins, so this is a default, not a policy. The same binary lands on very
+different settings without edits:
+
+```
+16-core Zen 5 + 16 GB GPU    16 workers, 12800 envs, minibatch 131072, chunk 19
+16-core Zen 3 + 16 GB GPU    16 workers, 12800 envs, minibatch 131072, chunk 9
+15-core Apple, no GPU        15 workers, 12288 envs, minibatch  32768, chunk 32
+```
+
+Rented containers are commonly CPU-quota limited — this box reported 30.72 cores
+of 64 threads — and exceeding the quota stalls the whole cgroup at scheduler
+period boundaries, which shows up as erratic barrier stalls rather than a clean
+slowdown. Deriving the worker count from the quota avoids that.
+
+Two knobs are worth knowing about:
+
+- `env.num_envs` sets the batch, since batch = `num_envs × (1 + mirror_fraction)
+  × horizon`. Pin it in the config if you want a fixed batch across machines, or
+  to continue an existing run with the batch it started on.
+- `collect.bf16` and `ppo.bf16` default off. The trunk is narrow enough that its
+  matmuls are small and the pass is bandwidth-bound, so the casts around them
+  cost more than the narrower activations save; the learner is also not the
+  critical path. Turn them on with `model.norm_fp32 = false` for a wider trunk,
+  where the matmuls should start to justify it.
+
+### Checking the simulator
+
+The sim's value is that it reproduces vanilla combat exactly, so it ships with
+two fingerprinting tools.
+
+```bash
+./build/simcheck configs/sword.toml 256 3000   # behaviour digest
+./build/veccheck configs/sword.toml 512 400    # parallel-path consistency
+```
+
+`simcheck` drives a fixed action script — the scripted bot mixed with
+pseudo-random input, so the damage, knockback, crit and death paths all run — and
+hashes everything training consumes: observations, critic observations, rewards,
+terminals, winners and raw physics state. Two builds that agree on its digest
+agree on every quantity training sees.
+
+`veccheck` covers what `simcheck` cannot. Environments are independent, so
+results must not depend on how work is split across threads: it runs the
+vectorised path at several worker counts with the step and observation passes
+both fused and separate, and exits nonzero unless every digest matches. Both run
+at the end of `cloud/setup.sh`.
 
 ## Inspect
 

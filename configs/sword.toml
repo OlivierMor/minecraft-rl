@@ -8,16 +8,11 @@ device = "auto"
 checkpoint_dir = "runs"
 total_updates = 100000000
 checkpoint_interval = 100
-workers = 28
-torch_threads = 16
 
 [env]
-num_envs = 24576
 
 [collect]
-cuda_graph = true
 overlap = true
-bf16 = true
 
 [components]
 obs = "standard"
@@ -117,13 +112,11 @@ entropy_schedule = [[0, 0.02], [8000, 0.01], [16000, 0.005]]
 vf_coef = 0.5
 grad_clip = 0.5
 epochs = 1
-minibatch = 262144
 norm_adv = true
 kl_stop = 0.03
 dual_clip = 3.0
 logit_l2 = 0.001
 v_clip = 0.0
-bf16 = true
 
 [selfplay]
 mirror_fraction = 0.5

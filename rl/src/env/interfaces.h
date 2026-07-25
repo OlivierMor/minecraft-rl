@@ -9,7 +9,6 @@
 
 namespace rl {
 
-
 struct ActionSpec {
     std::vector<int> branches;
     int numBranches() const { return (int)branches.size(); }
@@ -28,7 +27,6 @@ public:
     virtual mc::Input parse(const int32_t* branches) = 0;
 };
 
-
 class ObsBuilder {
 public:
     virtual ~ObsBuilder() = default;
@@ -44,9 +42,8 @@ public:
     virtual int size() const = 0;
     virtual void reset(const mc::Sim& sim, int player) = 0;
     virtual void build(const mc::Sim& sim, int player, const mc::Input& lastAction,
-                       float* out) = 0;
+                       const float* actorObs, float* out) = 0;
 };
-
 
 class RewardFunction {
 public:
@@ -58,9 +55,9 @@ public:
         return 0.0f;
     }
     virtual void collectStats(std::vector<std::pair<std::string, double>>& out) { (void)out; }
+    virtual void collectStatValues(std::vector<double>& out) { (void)out; }
     virtual void onUpdate(long update) { (void)update; }
 };
-
 
 enum class Verdict : uint8_t {
     Continue,
@@ -74,7 +71,6 @@ public:
     virtual void reset(const mc::Sim& sim) { (void)sim; }
     virtual Verdict check(const mc::Sim& sim, const mc::StepResult& r, int& winner) = 0;
 };
-
 
 struct SetupOp {
     enum Kind : uint8_t { Place, Motion, Ping, Hits, Seed } kind;

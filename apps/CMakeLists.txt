@@ -1,4 +1,4 @@
-foreach(tool train export_policy)
+foreach(tool train export_policy simcheck veccheck)
     add_executable(${tool} ${tool}.cpp)
     target_compile_options(${tool} PRIVATE ${RL_FLAGS})
     target_link_libraries(${tool} PRIVATE rlcore)

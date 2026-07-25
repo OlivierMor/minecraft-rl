@@ -13,13 +13,6 @@
 #else
 #define MCRL_HAS_CUDA_GRAPHS 0
 #endif
-#if __has_include(<ATen/autocast_mode.h>)
-#include <ATen/autocast_mode.h>
-#define MCRL_HAS_AUTOCAST 1
-#else
-#define MCRL_HAS_AUTOCAST 0
-#endif
-
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -36,6 +29,9 @@
 #include "model/policy.h"
 #include "ppo/learner.h"
 #include "ppo/rollout.h"
+#include "env/registry.h"
+#include "env/standard_obs.h"
+#include "runtime/autotune.h"
 #include "runtime/checkpoint.h"
 #include "runtime/logger.h"
 #include "selfplay/elo.h"
@@ -70,9 +66,41 @@ int main(int argc, char** argv) try {
         device = torch::Device(devStr);
     uint64_t seed = (uint64_t)cfg.num("run.seed", 1);
     torch::manual_seed(seed);
-    int hw = (int)std::thread::hardware_concurrency();
-    int workers = (int)cfg.num("run.workers", std::max(1, hw - 2));
-    torch::set_num_threads((int)cfg.num("run.torch_threads", device.is_cuda() ? 2 : std::max(1, hw / 2)));
+    MachineInfo machine = detectMachine();
+    printMachine(machine);
+
+    size_t perEnvBytes = 0;
+    {
+        constexpr int kProbe = 256;
+        constexpr int kWarmTicks = 64;
+        std::vector<std::unique_ptr<Env>> probe;
+        probe.reserve(kProbe);
+        size_t before = currentRssBytes();
+        for (int i = 0; i < kProbe; ++i)
+            probe.push_back(std::make_unique<Env>(i, seed + (uint64_t)i,
+                                                  registry::makeComponents(cfg)));
+        std::vector<float> probeObs((size_t)probe[0]->obsSize());
+        mc::Input in;
+        in.forward = in.attack = true;
+        for (int t = 0; t < kWarmTicks; ++t)
+            for (auto& e : probe) {
+                e->step(in, in);
+                e->buildObs(0, probeObs.data());
+            }
+        size_t after = currentRssBytes();
+        if (after > before) perEnvBytes = (after - before) / kProbe;
+        perEnvBytes = std::max(perEnvBytes, sizeof(Env));
+    }
+
+    const double mirrorFraction = cfg.num("selfplay.mirror_fraction", 0.5);
+    Plan plan = planFor(machine, cfg, StandardObs::SIZE,
+                        StandardObs::SIZE + StandardCriticObs::TRUTH_FLOATS,
+                        hiddenSizes(cfg).empty() ? 256 : hiddenSizes(cfg).back(),
+                        mirrorFraction, perEnvBytes);
+    printPlan(plan, machine);
+
+    int workers = (int)cfg.num("run.workers", plan.workers);
+    torch::set_num_threads((int)cfg.num("run.torch_threads", plan.torchThreads));
     if (device.is_cuda()) {
         at::globalContext().setAllowTF32CuBLAS(true);
         at::globalContext().setAllowTF32CuDNN(true);
@@ -85,20 +113,20 @@ int main(int argc, char** argv) try {
         std::ofstream(dir + "/config.toml") << cfg.rawText();
     }
 
-    WorkerPool pool(workers);
-    int N = (int)cfg.num("env.num_envs", 4096);
-    VecEnv vec(cfg, N, seed, pool);
+    WorkerPool pool(workers, cfg.boolean("run.pin_threads", true));
+    int N = (int)cfg.num("env.num_envs", plan.numEnvs);
+    VecEnv vec(cfg, N, seed, pool, (int)cfg.num("collect.chunk", plan.chunk));
     const int Do = vec.obsDim(), Dc = vec.criticObsDim();
     const ActionSpec spec = vec.spec();
     const int NB = spec.numBranches();
     const int M = std::min(N, std::max(0, (int)std::lround(N * cfg.num("selfplay.mirror_fraction", 0.5))));
     const int A = N + M;
-    const int T = (int)cfg.num("ppo.horizon", 128);
+    const int T = (int)cfg.num("ppo.horizon", plan.horizon);
 
     PolicyNet policy = buildPolicy(cfg, Do, spec);
     CriticNet critic = Dc > 0 ? buildCritic(cfg, Dc) : CriticNet(nullptr);
     Learner learner(policy, critic, device, cfg);
-    PPOParams pp = PPOParams::fromConfig(cfg);
+    PPOParams pp = PPOParams::fromConfig(cfg, plan.minibatch);
 
     OpponentPool oppPool(cfg);
     EloTracker elo(cfg.num("elo.anchor", 1000), cfg.num("elo.k_current", 8), cfg.num("elo.k_pool", 4));
@@ -113,7 +141,7 @@ int main(int argc, char** argv) try {
     }
     elo.openMatchLog(dir + "/matches.csv");
 
-    const int G = std::max(1, (int)cfg.num("selfplay.max_active_opponents", 4));
+    const int G = std::max(1, (int)cfg.num("selfplay.max_active_opponents", plan.maxActiveOpponents));
     std::vector<PolicyNet> replicas;
     std::vector<int> groupIds;
     for (int g = 0; g < G; ++g) {
@@ -127,7 +155,7 @@ int main(int argc, char** argv) try {
     evalReplica->eval();
     std::mt19937_64 rng(seed ^ 0x5be1fabull);
 
-    MatchRunner matches(cfg, (int)cfg.num("eval.parallel", 64), seed, pool, device);
+    MatchRunner matches(cfg, (int)cfg.num("eval.parallel", plan.evalParallel), seed, pool, device);
 
     auto hostOpts = torch::TensorOptions().dtype(torch::kFloat32);
     auto hostI32 = torch::TensorOptions().dtype(torch::kInt32);
@@ -141,10 +169,10 @@ int main(int argc, char** argv) try {
     torch::Tensor finalCobsHost = Dc > 0 ? torch::zeros({A, Dc}, hostOpts) : torch::Tensor();
     float* oppObsPtr = oppObsHost.data_ptr<float>();
     const bool useOverlap = cfg.boolean("collect.overlap", true) && M > 0 && M < N;
-    bool useGraphs = cfg.boolean("collect.cuda_graph", true) && device.is_cuda();
+    bool useGraphs = cfg.boolean("collect.cuda_graph", plan.cudaGraph) && device.is_cuda();
     (void)useGraphs;
-    const bool collectBf16 =
-        cfg.boolean("collect.bf16", true) && device.is_cuda() && MCRL_HAS_AUTOCAST;
+    const bool collectBf16 = cfg.boolean("collect.bf16", plan.bf16) && device.is_cuda();
+    const bool wantDeviceRollout = cfg.boolean("collect.device_rollout", plan.deviceRollout);
 
     CsvLogger log(dir + "/train_log.csv");
     std::signal(SIGINT, onSigint);
@@ -241,38 +269,28 @@ int main(int argc, char** argv) try {
         }
     };
 
+    const torch::ScalarType collectDt = collectBf16 ? torch::kBFloat16 : torch::kFloat32;
     auto actorMath = [&](Half& h) {
         torch::Tensor logits, value;
         torch::Tensor oppLogits[8];
-#if MCRL_HAS_AUTOCAST
-        if (collectBf16) {
-            at::autocast::set_autocast_enabled(at::kCUDA, true);
-            at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
-            at::autocast::set_autocast_cache_enabled(false);
-        }
-#endif
         if (Dc > 0) {
-            logits = actorPolicy->logitsOnly(h.obsDev);
-            value = actorCritic->forward(h.cobsDev);
+            logits = actorPolicy->logitsOnly(h.obsDev, collectDt);
+            value = actorCritic->forward(h.cobsDev, collectDt);
         } else {
-            std::tie(logits, value) = actorPolicy->forward(h.obsDev);
+            std::tie(logits, value) = actorPolicy->forward(h.obsDev, collectDt);
         }
         for (size_t k = 0; k < h.groups.size() && k < 8; ++k) {
             auto [ob, oe] = vec.poolGroupOppRows(h.groups[k]);
-            oppLogits[k] =
-                replicas[(size_t)h.groups[k]]->logitsOnly(oppObsDev.narrow(0, ob, oe - ob));
+            oppLogits[k] = replicas[(size_t)h.groups[k]]->logitsOnly(
+                oppObsDev.narrow(0, ob, oe - ob), collectDt);
         }
-#if MCRL_HAS_AUTOCAST
-        if (collectBf16) at::autocast::set_autocast_enabled(at::kCUDA, false);
-#endif
-        auto [acts, lp] = sampleWithLogProb(logits.to(torch::kFloat32), spec, false);
+        auto [acts, lp] = sampleWithLogProb(logits, spec, false);
         h.actsDev.copy_(acts.to(torch::kInt32));
         h.lpvalDev.narrow(0, 0, h.rows).copy_(lp);
-        h.lpvalDev.narrow(0, h.rows, h.rows).copy_(value.to(torch::kFloat32));
+        h.lpvalDev.narrow(0, h.rows, h.rows).copy_(value);
         for (size_t k = 0; k < h.groups.size() && k < 8; ++k) {
             auto [ob, oe] = vec.poolGroupOppRows(h.groups[k]);
-            torch::Tensor oa =
-                sampleActions(oppLogits[k].to(torch::kFloat32), spec, oppDeterministic);
+            torch::Tensor oa = sampleActions(oppLogits[k], spec, oppDeterministic);
             h.oppActsDev.narrow(0, ob, oe - ob).copy_(oa.to(torch::kInt32));
         }
     };
@@ -286,6 +304,18 @@ int main(int argc, char** argv) try {
             if (Dc > 0)
                 h.cobsDev.narrow(0, dst, c.len).copy_(cobsT.narrow(0, c.row0, c.len), true);
             dst += c.len;
+        }
+        if (roll.onDevice()) {
+            torch::Tensor obsSlice = roll.obsDev.select(0, t);
+            torch::Tensor cobsSlice = Dc > 0 ? roll.cobsDev.select(0, t) : torch::Tensor();
+            int src = 0;
+            for (const Chunk& c : h.chunks) {
+                obsSlice.narrow(0, c.row0, c.len).copy_(h.obsDev.narrow(0, src, c.len), true);
+                if (Dc > 0)
+                    cobsSlice.narrow(0, c.row0, c.len)
+                        .copy_(h.cobsDev.narrow(0, src, c.len), true);
+                src += c.len;
+            }
         }
         if (h.oppRows > 0)
             oppObsDev.narrow(0, 0, h.oppRows).copy_(oppObsHost.narrow(0, 0, h.oppRows), true);
@@ -380,6 +410,13 @@ int main(int argc, char** argv) try {
     Batch* trainB = &bufA;
     Batch* collectB = &bufB;
 
+    if (device.is_cuda() && wantDeviceRollout) {
+        bufA.roll.allocDevice(device, collectDt);
+        bufB.roll.allocDevice(device, collectDt);
+        std::printf("device-resident rollout: %s, learner skips its H2D\n",
+                    humanBytes(plan.deviceRolloutBytes).c_str());
+    }
+
     std::atomic<double> lastCollectMs{0.0};
 
     auto collectBatch = [&](Batch& b, long batchIdx) {
@@ -408,15 +445,21 @@ int main(int argc, char** argv) try {
             for (int t = 0; t < T; ++t) {
                 launchHalf(h0, roll, t);
                 if (t > 0)
-                    vec.step(actPtr, rewBase + (size_t)(t - 1) * A,
-                             doneBase + (size_t)(t - 1) * A, &roll.sink, t - 1, h1.e0, h1.e1);
-                vec.buildObs(obsPtrAt(t), oppObsPtr, cobsPtrAt(t), h1.e0, h1.e1);
+                    vec.stepAndBuildObs(actPtr, rewBase + (size_t)(t - 1) * A,
+                                        doneBase + (size_t)(t - 1) * A, &roll.sink, t - 1,
+                                        obsPtrAt(t), oppObsPtr, cobsPtrAt(t), h1.e0, h1.e1);
+                else
+                    vec.buildObs(obsPtrAt(0), oppObsPtr, cobsPtrAt(0), h1.e0, h1.e1);
                 finishHalf(h0, roll, t);
                 launchHalf(h1, roll, t);
-                vec.step(actPtr, rewBase + (size_t)t * A,
-                         doneBase + (size_t)t * A, &roll.sink, t, h0.e0, h0.e1);
                 if (t + 1 < T)
-                    vec.buildObs(obsPtrAt(t + 1), oppObsPtr, cobsPtrAt(t + 1), h0.e0, h0.e1);
+                    vec.stepAndBuildObs(actPtr, rewBase + (size_t)t * A,
+                                        doneBase + (size_t)t * A, &roll.sink, t,
+                                        obsPtrAt(t + 1), oppObsPtr, cobsPtrAt(t + 1),
+                                        h0.e0, h0.e1);
+                else
+                    vec.step(actPtr, rewBase + (size_t)t * A, doneBase + (size_t)t * A,
+                             &roll.sink, t, h0.e0, h0.e1);
                 finishHalf(h1, roll, t);
             }
             vec.step(actPtr, rewBase + (size_t)(T - 1) * A, doneBase + (size_t)(T - 1) * A,
@@ -427,9 +470,13 @@ int main(int argc, char** argv) try {
             for (int t = 0; t < T; ++t) {
                 launchHalf(h, roll, t);
                 finishHalf(h, roll, t);
-                vec.step(actPtr, rewBase + (size_t)t * A, doneBase + (size_t)t * A,
-                         &roll.sink, t);
-                if (t + 1 < T) vec.buildObs(obsPtrAt(t + 1), oppObsPtr, cobsPtrAt(t + 1));
+                if (t + 1 < T)
+                    vec.stepAndBuildObs(actPtr, rewBase + (size_t)t * A,
+                                        doneBase + (size_t)t * A, &roll.sink, t,
+                                        obsPtrAt(t + 1), oppObsPtr, cobsPtrAt(t + 1), 0, -1);
+                else
+                    vec.step(actPtr, rewBase + (size_t)t * A, doneBase + (size_t)t * A,
+                             &roll.sink, t);
             }
         }
 
@@ -462,6 +509,7 @@ int main(int argc, char** argv) try {
     std::thread collector;
 
     double winVsScripted = 0.5, winVsPool = 0.5;
+    std::vector<double> rewardStatBuf;
     long epCount = 0;
     double epLenSum = 0, epHitsSum = 0;
     double epCritsSum = 0, epJumpsSum = 0, epMaxComboSum = 0;
@@ -610,7 +658,9 @@ int main(int argc, char** argv) try {
         row.emplace_back("stall_ms", stallMs);
         row.emplace_back("other_ms", otherMs);
         row.emplace_back("pool_size", (double)oppPool.size());
-        for (auto& [k, v] : vec.rewardStats()) row.emplace_back(k, v);
+        vec.rewardStats(rewardStatBuf);
+        for (size_t i = 0; i < rewardStatBuf.size(); ++i)
+            row.emplace_back(vec.rewardStatNames()[i], rewardStatBuf[i]);
         log.log(row);
         if (st.update % logInterval == 0) {
             std::printf("upd %6ld | steps %10ld | sps %8.0f | elo %6.0f | wr(bot) %.2f | "

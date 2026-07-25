@@ -7,8 +7,8 @@
 
 namespace rl {
 
-VecEnv::VecEnv(const Config& cfg, int numEnvs, uint64_t seed, WorkerPool& pool)
-    : workers_(pool) {
+VecEnv::VecEnv(const Config& cfg, int numEnvs, uint64_t seed, WorkerPool& pool, int chunk)
+    : workers_(pool), chunk_(std::max(1, chunk)) {
     envs_.reserve((size_t)numEnvs);
     for (int i = 0; i < numEnvs; ++i)
         envs_.push_back(std::make_unique<Env>(i, seed + (uint64_t)i * 9973ULL,
@@ -24,6 +24,15 @@ VecEnv::VecEnv(const Config& cfg, int numEnvs, uint64_t seed, WorkerPool& pool)
     criticObsDim_ = envs_[0]->criticObsSize();
     spec_ = envs_[0]->spec();
     workerStats_.resize((size_t)workers_.size());
+    cursors_ = std::vector<Cursor>((size_t)workers_.size());
+    {
+        std::vector<std::pair<std::string, double>> named;
+        envs_[0]->rewardFn().collectStats(named);
+        for (auto& [k, v] : named) {
+            (void)v;
+            rewardStatNames_.push_back(k);
+        }
+    }
     setPartition(numEnvs, 0, 0, 0);
 }
 
@@ -48,31 +57,62 @@ void VecEnv::setPartition(int mirror, int poolEnvs, int scripted, int poolGroups
     }
 }
 
-void VecEnv::buildObs(float* learnerOut, float* oppOut, float* criticOut,
-                      int e0, int e1) {
-    const int n = N(), sideRows = mirror_ + poolEnvs_;
-    if (e1 < 0) e1 = n;
-    std::atomic<int> cursor{e0};
-    constexpr int CHUNK = 32;
-    auto job = [&](int) {
-        for (int b; (b = cursor.fetch_add(CHUNK, std::memory_order_relaxed)) < e1;) {
-        const int hi = std::min(e1, b + CHUNK);
-        for (int e = b; e < hi; ++e) {
-            Env& env = *envs_[(size_t)e];
-            env.buildObs(0, learnerOut + (size_t)e * obsDim_);
-            if (e < mirror_)
-                env.buildObs(1, learnerOut + ((size_t)n + e) * obsDim_);
-            else if (e < sideRows)
-                env.buildObs(1, oppOut + (size_t)(e - mirror_) * obsDim_);
-            if (criticOut) {
-                env.buildCriticObs(0, criticOut + (size_t)e * criticObsDim_);
-                if (e < mirror_)
-                    env.buildCriticObs(1, criticOut + ((size_t)n + e) * criticObsDim_);
-            }
-        }
+template <class Body>
+void VecEnv::runPartitioned(int e0, int e1, Body&& body) {
+    const int W = workers_.size();
+    for (int w = 0; w < W; ++w) {
+        auto [b, e] = workers_.ownedRange(e0, e1, w);
+        cursors_[(size_t)w].next.store(b, std::memory_order_relaxed);
+        cursors_[(size_t)w].end = e;
+    }
+    auto job = [&](int w) {
+        Cursor& mine = cursors_[(size_t)w];
+        for (int b; (b = mine.next.fetch_add(chunk_, std::memory_order_relaxed)) < mine.end;)
+            body(b, std::min(mine.end, b + chunk_), w);
+        for (int i = 1; i < W; ++i) {
+            Cursor& other = cursors_[(size_t)((w + i) % W)];
+            for (int b; (b = other.next.fetch_add(chunk_, std::memory_order_relaxed)) < other.end;)
+                body(b, std::min(other.end, b + chunk_), w);
         }
     };
     workers_.run(job);
+}
+
+void VecEnv::obsRange(int e0, int e1, float* learnerOut, float* oppOut, float* criticOut) {
+    const int n = N(), sideRows = mirror_ + poolEnvs_;
+    for (int e = e0; e < e1; ++e) {
+        Env& env = *envs_[(size_t)e];
+        float* own = learnerOut + (size_t)e * obsDim_;
+        float* mirrorObs = e < mirror_ ? learnerOut + ((size_t)n + e) * obsDim_ : nullptr;
+        env.buildObs(0, own);
+        if (mirrorObs)
+            env.buildObs(1, mirrorObs);
+        else if (e < sideRows)
+            env.buildObs(1, oppOut + (size_t)(e - mirror_) * obsDim_);
+        if (criticOut) {
+            env.buildCriticObs(0, own, criticOut + (size_t)e * criticObsDim_);
+            if (mirrorObs)
+                env.buildCriticObs(1, mirrorObs, criticOut + ((size_t)n + e) * criticObsDim_);
+        }
+    }
+}
+
+void VecEnv::buildObs(float* learnerOut, float* oppOut, float* criticOut,
+                      int e0, int e1) {
+    if (e1 < 0) e1 = N();
+    runPartitioned(e0, e1, [&](int b, int hi, int) {
+        obsRange(b, hi, learnerOut, oppOut, criticOut);
+    });
+}
+
+void VecEnv::stepAndBuildObs(const int32_t* actions, float* rewardOut, uint8_t* doneOut,
+                             TruncSink* trunc, int tStep, float* learnerOut, float* oppOut,
+                             float* criticOut, int e0, int e1) {
+    if (e1 < 0) e1 = N();
+    runPartitioned(e0, e1, [&](int b, int hi, int w) {
+        stepRange(b, hi, actions, rewardOut, doneOut, trunc, tStep, w);
+        obsRange(b, hi, learnerOut, oppOut, criticOut);
+    });
 }
 
 void VecEnv::stepRange(int e0, int e1, const int32_t* actions, float* rewardOut,
@@ -106,9 +146,10 @@ void VecEnv::stepRange(int e0, int e1, const int32_t* actions, float* rewardOut,
                         continue;
                     }
                     int agentRow = s == 0 ? e : n + e;
-                    env.buildObs(s, trunc->obs + (size_t)slot * obsDim_);
+                    float* tObs = trunc->obs + (size_t)slot * obsDim_;
+                    env.buildObs(s, tObs);
                     if (trunc->cobs)
-                        env.buildCriticObs(s, trunc->cobs + (size_t)slot * criticObsDim_);
+                        env.buildCriticObs(s, tObs, trunc->cobs + (size_t)slot * criticObsDim_);
                     trunc->agent[slot] = agentRow;
                     trunc->t[slot] = tStep;
                 }
@@ -136,13 +177,9 @@ void VecEnv::stepRange(int e0, int e1, const int32_t* actions, float* rewardOut,
 void VecEnv::step(const int32_t* actions, float* rewardOut, uint8_t* doneOut,
                   TruncSink* trunc, int tStep, int e0, int e1) {
     if (e1 < 0) e1 = N();
-    std::atomic<int> cursor{e0};
-    constexpr int CHUNK = 32;
-    auto job = [&](int w) {
-        for (int b; (b = cursor.fetch_add(CHUNK, std::memory_order_relaxed)) < e1;)
-            stepRange(b, std::min(e1, b + CHUNK), actions, rewardOut, doneOut, trunc, tStep, w);
-    };
-    workers_.run(job);
+    runPartitioned(e0, e1, [&](int b, int hi, int w) {
+        stepRange(b, hi, actions, rewardOut, doneOut, trunc, tStep, w);
+    });
 }
 
 void VecEnv::stepSerial(const int32_t* actions, float* rewardOut, uint8_t* doneOut,
@@ -159,21 +196,19 @@ std::vector<EpisodeStat> VecEnv::drainStats() {
     return out;
 }
 
-std::vector<std::pair<std::string, double>> VecEnv::rewardStats() {
-    std::vector<std::pair<std::string, double>> merged;
-    std::vector<std::pair<std::string, double>> one;
+void VecEnv::rewardStats(std::vector<double>& out) {
+    out.assign(rewardStatNames_.size(), 0.0);
+    if (out.empty()) return;
+    std::vector<double> one;
+    one.reserve(out.size());
     for (auto& env : envs_) {
         one.clear();
-        env->rewardFn().collectStats(one);
-        if (merged.empty()) {
-            merged = one;
-        } else {
-            for (size_t i = 0; i < one.size() && i < merged.size(); ++i)
-                merged[i].second += one[i].second;
-        }
+        env->rewardFn().collectStatValues(one);
+        const size_t k = std::min(one.size(), out.size());
+        for (size_t i = 0; i < k; ++i) out[i] += one[i];
     }
-    for (auto& [k, v] : merged) v /= (double)envs_.size();
-    return merged;
+    const double inv = 1.0 / (double)envs_.size();
+    for (double& v : out) v *= inv;
 }
 
 }
