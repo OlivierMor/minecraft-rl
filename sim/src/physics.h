@@ -79,6 +79,19 @@ struct Player {
     bool swinging = false;
     int swingTime = 0;
 
+    // True when the box at the current pose is known to be collision-free
+    // because a collision-resolved move put it there. Entity.move clips
+    // movement so the resulting AABB intersects nothing, and canFit deflates
+    // by 1e-7 (strictly smaller), so the proof carries. Cleared by any
+    // unresolved reposition; see setPosition.
+    bool fitProven = false;
+
+    // Cached facing trig, self-validating on the yaw it was computed for.
+    // getInputVector, jumpFromGround and isHorizontalCollisionMinor all take
+    // sin/cos of the same p.yaw within one tick.
+    float yawTrigFor = 1.0e30f;
+    float sinYaw = 0.0f, cosYaw = 0.0f;
+
     float height() const { return pose == Pose::Crouching ? HEIGHT_CROUCHING : HEIGHT_STANDING; }
     float eyeHeight() const { return pose == Pose::Crouching ? EYE_CROUCHING : EYE_STANDING; }
     Vec3 eyePos() const { return {posX, posY + (double)eyeHeight(), posZ}; }
