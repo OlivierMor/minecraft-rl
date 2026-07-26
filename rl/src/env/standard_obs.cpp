@@ -11,10 +11,16 @@ namespace {
 constexpr float DEG2RAD = 3.14159265358979323846f / 180.0f;
 constexpr float RAD2DEG = 180.0f / 3.14159265358979323846f;
 
-inline void egoFrame(float yawDeg, double dx, double dz, float& right, float& fwd) {
-    float s = std::sin(yawDeg * DEG2RAD), c = std::cos(yawDeg * DEG2RAD);
-    right = (float)(dx * c + dz * s);
-    fwd = (float)(-dx * s + dz * c);
+// The ego basis depends only on the player's yaw, but egoFrame was recomputing
+// sin and cos on every call and build() calls it three times with the same yaw
+// (four counting advance()). Hoisting the basis leaves the arithmetic and the
+// results bit-identical and removes six libm transcendentals per agent-tick.
+inline EgoBasis egoBasis(float yawDeg) {
+    return {std::sin(yawDeg * DEG2RAD), std::cos(yawDeg * DEG2RAD)};
+}
+inline void egoFrame(const EgoBasis& b, double dx, double dz, float& right, float& fwd) {
+    right = (float)(dx * b.c + dz * b.s);
+    fwd = (float)(-dx * b.s + dz * b.c);
 }
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -51,6 +57,11 @@ void StandardObs::reset(const mc::ClientSim& view) {
 }
 
 void StandardObs::advance(const mc::Player& me, const mc::RemoteView& op, int tick) {
+    advance(me, op, tick, egoBasis(me.yaw));
+}
+
+void StandardObs::advance(const mc::Player& me, const mc::RemoteView& op, int tick,
+                          const EgoBasis& eb) {
     if (tick == lastTick_) return;
     lastTick_ = tick;
 
@@ -83,7 +94,7 @@ void StandardObs::advance(const mc::Player& me, const mc::RemoteView& op, int ti
     prevHdist_ = hdist;
 
     float rr, rf, ovx, ovz;
-    egoFrame(me.yaw, dx, dz, rr, rf);
+    egoFrame(eb, dx, dz, rr, rf);
     ovx = (float)(op.posX - op.prevPosX);
     ovz = (float)(op.posZ - op.prevPosZ);
     float cur[FRAME] = {clampf(rr / 10.0f, -3, 3), clampf(rf / 10.0f, -3, 3),
@@ -105,11 +116,12 @@ void StandardObs::build(const mc::ClientSim& view, const mc::Input& la,
     (void)ownPingMs;
     const mc::Player& me = view.self;
     const mc::RemoteView& op = view.remote;
-    advance(me, op, tick);
+    const EgoBasis eb = egoBasis(me.yaw);
+    advance(me, op, tick, eb);
     int k = 0;
 
     float vr, vf;
-    egoFrame(me.yaw, me.posX - me.prevPosX, me.posZ - me.prevPosZ, vr, vf);
+    egoFrame(eb, me.posX - me.prevPosX, me.posZ - me.prevPosZ, vr, vf);
     o[k++] = clampf(vr / 0.3f, -3, 3);
     o[k++] = clampf(vf / 0.3f, -3, 3);
     o[k++] = clampf((float)(me.posY - me.prevPosY) / 0.5f, -3, 3);
@@ -123,14 +135,14 @@ void StandardObs::build(const mc::ClientSim& view, const mc::Input& la,
 
     double dx = op.posX - me.posX, dy = op.posY - me.posY, dz = op.posZ - me.posZ;
     float rr, rf;
-    egoFrame(me.yaw, dx, dz, rr, rf);
+    egoFrame(eb, dx, dz, rr, rf);
     float hdist = std::sqrt((float)(dx * dx + dz * dz));
     o[k++] = clampf(rr / 10.0f, -3, 3);
     o[k++] = clampf(rf / 10.0f, -3, 3);
     o[k++] = clampf((float)dy / 3.0f, -2, 2);
     o[k++] = clampf(hdist / 10.0f, 0, 4);
     float ovr, ovf;
-    egoFrame(me.yaw, op.posX - op.prevPosX, op.posZ - op.prevPosZ, ovr, ovf);
+    egoFrame(eb, op.posX - op.prevPosX, op.posZ - op.prevPosZ, ovr, ovf);
     o[k++] = clampf(ovr / 0.3f, -3, 3);
     o[k++] = clampf(ovf / 0.3f, -3, 3);
     o[k++] = clampf((float)(op.posY - op.prevPosY) / 0.5f, -3, 3);
@@ -205,8 +217,9 @@ void StandardCriticObs::build(const mc::Sim& sim, int player, const mc::Input& l
     int k = 0;
     double dx = op.posX - me.posX, dy = op.posY - me.posY, dz = op.posZ - me.posZ;
     float rr, rf, ovr, ovf;
-    egoFrame(me.yaw, dx, dz, rr, rf);
-    egoFrame(me.yaw, op.posX - op.prevPosX, op.posZ - op.prevPosZ, ovr, ovf);
+    const EgoBasis eb = egoBasis(me.yaw);
+    egoFrame(eb, dx, dz, rr, rf);
+    egoFrame(eb, op.posX - op.prevPosX, op.posZ - op.prevPosZ, ovr, ovf);
     o[k++] = clampf(rr / 10.0f, -3, 3);
     o[k++] = clampf(rf / 10.0f, -3, 3);
     o[k++] = clampf((float)dy / 3.0f, -2, 2);
