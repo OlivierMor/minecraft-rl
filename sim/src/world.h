@@ -58,50 +58,74 @@ public:
         return dx * dx + dz * dz < lim * lim;
     }
 
-    void getCollidingBoundingBoxes(const AABB& query, BoxList& out) const {
+    // query and out cannot overlap, but the compiler cannot know that: every
+    // out.push_back() store would otherwise be assumed to potentially clobber
+    // query, forcing its fields to be reloaded from memory each iteration.
+    //
+    // Cell bounds are tight and each axis is tested directly rather than by
+    // materialising an AABB per candidate and calling the full six-way
+    // intersects. AABB::intersects is strict, so unit cube (x,y,z) overlaps
+    // query exactly when query.minX < x+1 && query.maxX > x on every axis.
+    // The integers satisfying that on X are (minX-1, maxX), whose range is
+    // covered by floor(minX)..floor(maxX) -- the old floor(minX)-1 ..
+    // floor(maxX)+1 scanned 9-16 cells for a 0.6-wide player where at most 4
+    // can match, building and discarding an AABB for each miss. Per-axis tests
+    // are hoisted out of the inner loops. Same cells, same order, same output.
+    void getCollidingBoundingBoxes(const AABB& __restrict query,
+                                   BoxList& __restrict out) const {
         out.clear();
-        int x0 = Mth::floor(query.minX) - 1, x1 = Mth::floor(query.maxX) + 1;
-        int y0 = Mth::floor(query.minY) - 1, y1 = Mth::floor(query.maxY) + 1;
-        int z0 = Mth::floor(query.minZ) - 1, z1 = Mth::floor(query.maxZ) + 1;
-        if (y0 > WALL_HEIGHT || y1 < -1) return;
+        int x0 = Mth::floor(query.minX), x1 = Mth::floor(query.maxX);
+        int y0 = Mth::floor(query.minY), y1 = Mth::floor(query.maxY);
+        int z0 = Mth::floor(query.minZ), z1 = Mth::floor(query.maxZ);
+        if (y0 > WALL_HEIGHT - 1 || y1 < -1) return;
         if (y0 < -1) y0 = -1;
         if (y1 > WALL_HEIGHT - 1) y1 = WALL_HEIGHT - 1;
         if (deepInsideDisc(query)) {
             if (!(query.minY < 0.0 && query.maxY > -1.0)) return;
-            for (int x = x0; x <= x1; ++x)
+            for (int x = x0; x <= x1; ++x) {
+                if (!(query.minX < (double)x + 1.0 && query.maxX > (double)x)) continue;
                 for (int z = z0; z <= z1; ++z) {
-                    AABB b((double)x, -1.0, (double)z, (double)x + 1.0, 0.0, (double)z + 1.0);
-                    if (query.intersects(b)) out.push_back(b);
+                    if (!(query.minZ < (double)z + 1.0 && query.maxZ > (double)z)) continue;
+                    out.push_back(AABB((double)x, -1.0, (double)z,
+                                       (double)x + 1.0, 0.0, (double)z + 1.0));
                 }
+            }
             return;
         }
-        for (int x = x0; x <= x1; ++x)
-            for (int z = z0; z <= z1; ++z)
+        for (int x = x0; x <= x1; ++x) {
+            if (!(query.minX < (double)x + 1.0 && query.maxX > (double)x)) continue;
+            for (int z = z0; z <= z1; ++z) {
+                if (!(query.minZ < (double)z + 1.0 && query.maxZ > (double)z)) continue;
                 for (int y = y0; y <= y1; ++y) {
+                    if (!(query.minY < (double)y + 1.0 && query.maxY > (double)y)) continue;
                     if (!solid(x, y, z)) continue;
-                    AABB b((double)x, (double)y, (double)z,
-                           (double)x + 1.0, (double)y + 1.0, (double)z + 1.0);
-                    if (query.intersects(b)) out.push_back(b);
+                    out.push_back(AABB((double)x, (double)y, (double)z, (double)x + 1.0,
+                                       (double)y + 1.0, (double)z + 1.0));
                 }
+            }
+        }
     }
 
+    // Same tight bounds and direct per-axis predicate as the gather above.
     bool noCollision(const AABB& query) const {
-        int x0 = Mth::floor(query.minX) - 1, x1 = Mth::floor(query.maxX) + 1;
-        int y0 = Mth::floor(query.minY) - 1, y1 = Mth::floor(query.maxY) + 1;
-        int z0 = Mth::floor(query.minZ) - 1, z1 = Mth::floor(query.maxZ) + 1;
-        if (y0 > WALL_HEIGHT || y1 < -1) return true;
+        int x0 = Mth::floor(query.minX), x1 = Mth::floor(query.maxX);
+        int y0 = Mth::floor(query.minY), y1 = Mth::floor(query.maxY);
+        int z0 = Mth::floor(query.minZ), z1 = Mth::floor(query.maxZ);
+        if (y0 > WALL_HEIGHT - 1 || y1 < -1) return true;
         if (y0 < -1) y0 = -1;
         if (y1 > WALL_HEIGHT - 1) y1 = WALL_HEIGHT - 1;
         if (deepInsideDisc(query))
             return !(query.minY < 0.0 && query.maxY > -1.0);
-        for (int x = x0; x <= x1; ++x)
-            for (int z = z0; z <= z1; ++z)
+        for (int x = x0; x <= x1; ++x) {
+            if (!(query.minX < (double)x + 1.0 && query.maxX > (double)x)) continue;
+            for (int z = z0; z <= z1; ++z) {
+                if (!(query.minZ < (double)z + 1.0 && query.maxZ > (double)z)) continue;
                 for (int y = y0; y <= y1; ++y) {
-                    if (!solid(x, y, z)) continue;
-                    AABB b((double)x, (double)y, (double)z,
-                           (double)x + 1.0, (double)y + 1.0, (double)z + 1.0);
-                    if (query.intersects(b)) return false;
+                    if (!(query.minY < (double)y + 1.0 && query.maxY > (double)y)) continue;
+                    if (solid(x, y, z)) return false;
                 }
+            }
+        }
         return true;
     }
 
