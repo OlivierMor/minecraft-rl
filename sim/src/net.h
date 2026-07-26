@@ -25,37 +25,35 @@ struct Pkt {
         S_Score,
     } type;
 
-    bool kForward = false, kBack = false, kLeft = false, kRight = false;
-    bool kJump = false, kShift = false, kSprint = false;
-
-    bool hasPos = false, hasLook = false;
-    bool onGround = false, horizontalCollision = false;
+    // 16 standalone flags packed into two bytes. Assignment syntax at every
+    // call site is unchanged.
+    bool kForward : 1, kBack : 1, kLeft : 1, kRight : 1;
+    bool kJump : 1, kShift : 1, kSprint : 1;
+    bool hasPos : 1, hasLook : 1, onGround : 1, horizontalCollision : 1;
+    bool secondaryAction : 1, aboutSelf : 1;
+    bool sprinting : 1, crouching : 1, sprintMod : 1;
     double x = 0, y = 0, z = 0;
     float yaw = 0, pitch = 0;
 
     enum Action : uint8_t { StartSprint, StopSprint };
     uint8_t action = 0;
 
-    bool secondaryAction = false;
 
     int16_t dx = 0, dy = 0, dz = 0;
     int8_t byaw = 0, bpitch = 0;
 
-    bool aboutSelf = false;
     int16_t mx = 0, my = 0, mz = 0;
 
-    bool sprinting = false, crouching = false;
     float health = 0.0f;
 
-    bool sprintMod = false;
 
     int16_t gearDamage[5] = {0, 0, 0, 0, 0};
     bool gearBroken[5] = {false, false, false, false, false};
 
-    int food = 20;
+    int16_t food = 20;
     float saturation = 5.0f;
 
-    int hits0 = 0, hits1 = 0;
+    int16_t hits0 = 0, hits1 = 0;
 };
 
 class Channel {
@@ -77,10 +75,17 @@ public:
     template <class F>
     void drain(int now, F&& handle) {
         while (n_ > 0 && q_[head_].at <= now) {
-            Pkt p = q_[head_].pkt;
+            // Hand the slot to the handler by reference and retire it after.
+            // Copying the packet out cost a full Pkt store per delivery, which
+            // showed up as ~19% of Sim::step alongside the send-side store.
+            // Retiring after the call keeps the slot alive for its duration; a
+            // handler that sends on this same channel writes to slot
+            // (head_ + n_) % CAP, which is never the slot being read while
+            // n_ < CAP -- and send() already throws on overflow.
+            const Pkt& p = q_[head_].pkt;
+            handle(p);
             if (++head_ >= CAP) head_ = 0;
             --n_;
-            handle(p);
         }
     }
 

@@ -265,7 +265,15 @@ private:
         bool shaped;
         std::unique_ptr<RewardFunction> fn;
         double sum = 0;
+        // weight folded with the current shaping scale. scale_ only moves in
+        // onUpdate (once per PPO update), so recomputing this per part per
+        // agent per tick was a branch and a multiply for a value that is
+        // constant across the whole rollout.
+        float effective = 0.0f;
     };
+    void refreshEffectiveWeights() {
+        for (auto& p : parts_) p.effective = p.shaped ? (float)(p.weight * scale_) : p.weight;
+    }
     std::vector<Part> parts_;
     std::vector<std::pair<double, double>> schedule_;
     double scale_ = 1.0;

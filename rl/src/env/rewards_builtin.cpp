@@ -307,7 +307,8 @@ float CritComboReward::step(const mc::Sim& sim, const mc::StepResult& r, int p) 
 
 void CombinedReward::add(std::string name, float weight, std::unique_ptr<RewardFunction> fn,
                          bool shaped) {
-    parts_.push_back({std::move(name), weight, shaped, std::move(fn), 0});
+    parts_.push_back({std::move(name), weight, shaped, std::move(fn), 0,
+                      shaped ? (float)(weight * scale_) : weight});
 }
 
 void CombinedReward::onUpdate(long update) {
@@ -323,6 +324,7 @@ void CombinedReward::onUpdate(long update) {
             px = cx; py = cy; first = false;
         }
     }
+    refreshEffectiveWeights();
     for (auto& p : parts_) p.fn->onUpdate(update);
 }
 
@@ -333,8 +335,7 @@ void CombinedReward::reset(const mc::Sim& sim) {
 float CombinedReward::step(const mc::Sim& sim, const mc::StepResult& r, int player) {
     float total = 0;
     for (auto& p : parts_) {
-        float w = p.shaped ? (float)(p.weight * scale_) : p.weight;
-        float v = w * p.fn->step(sim, r, player);
+        float v = p.effective * p.fn->step(sim, r, player);
         p.sum += v;
         total += v;
     }
@@ -345,8 +346,7 @@ float CombinedReward::step(const mc::Sim& sim, const mc::StepResult& r, int play
 float CombinedReward::terminal(const mc::Sim& sim, int player, int winner, bool truncated) {
     float total = 0;
     for (auto& p : parts_) {
-        float w = p.shaped ? (float)(p.weight * scale_) : p.weight;
-        float v = w * p.fn->terminal(sim, player, winner, truncated);
+        float v = p.effective * p.fn->terminal(sim, player, winner, truncated);
         p.sum += v;
         total += v;
     }

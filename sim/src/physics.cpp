@@ -1,6 +1,7 @@
 #include "physics.h"
 
 #include <algorithm>
+#include <array>
 
 namespace mc1218 {
 
@@ -15,6 +16,18 @@ AABB makePlayerBB(double x, double y, double z, Pose pose) {
 void setPosition(Player& p, double x, double y, double z) {
     p.posX = x; p.posY = y; p.posZ = z;
     p.bb = makePlayerBB(x, y, z, p.pose);
+    // A raw reposition (spawn, teleport, packet sync) is not collision
+    // resolved, so any standing fit proof is void. moveEntity re-establishes
+    // it after collide().
+    p.fitProven = false;
+}
+
+static void ensureYawTrig(Player& p) {
+    if (p.yawTrigFor != p.yaw) {
+        p.yawTrigFor = p.yaw;
+        p.sinYaw = Mth::sin(p.yaw * DEG_TO_RAD_F);
+        p.cosYaw = Mth::cos(p.yaw * DEG_TO_RAD_F);
+    }
 }
 
 void applyLook(Player& p, float yawDelta, float pitchDelta) {
@@ -41,9 +54,9 @@ void jumpFromGround(Player& p) {
     if (f <= 1.0E-5f) return;
     p.motionY = std::max((double)f, p.motionY);
     if (p.sprinting) {
-        float f2 = p.yaw * DEG_TO_RAD_F;
-        p.motionX += (double)(-Mth::sin(f2)) * 0.2;
-        p.motionZ += (double)Mth::cos(f2) * 0.2;
+        ensureYawTrig(p);
+        p.motionX += (double)(-p.sinYaw) * 0.2;
+        p.motionZ += (double)p.cosYaw * 0.2;
     }
     p.hasImpulse = true;
 }
@@ -127,8 +140,48 @@ static int collectCandidateStepUpHeights(const AABB& box, const BoxList& shapes,
     return n;
 }
 
+// Away from the wall ring the only solid cell inside the disc is the floor slab
+// at y=[-1,0] (Arena::solid is false for y>=0 unless wallRing). For a box whose
+// minY is already >= 0 that has three exact consequences:
+//
+//   - cubeCollideY against the slab reduces to clamping a downward dy at the
+//     slab top, since cube.minY=-1 is unreachable from above;
+//   - after that clamp minY is still >= 0, so cubeOverlapPerp(minY,maxY,-1,0)
+//     is false and neither cubeCollideX nor cubeCollideZ can ever clip;
+//   - collidedX and collidedZ are therefore false, so the auto-step probe in
+//     collide() cannot trigger.
+//
+// The whole gather / BoxList / three-pass scan collapses to one comparison.
+// Every epsilon is reproduced from collideWithShapes, including its empty-list
+// behaviour of returning vec verbatim without zeroing sub-epsilon components.
+static bool flatFloorCollide(const AABB& box, const Vec3& vec, const AABB& expanded,
+                             Vec3& out) {
+    if (!(box.minY >= 0.0) || !Arena::deepInsideDisc(expanded)) return false;
+    if (!(expanded.minY < 0.0 && expanded.maxY > -1.0)) {
+        out = vec;  // gather would be empty; collideWithShapes returns vec as-is
+        return true;
+    }
+    double dy = vec.y;
+    if (dy != 0.0) {
+        if (std::abs(dy) < 1.0E-7) {
+            dy = 0.0;
+        } else {
+            if (dy < 0.0 && box.minY + 1.0E-7 > 0.0) dy = std::max(dy, -box.minY);
+            if (std::abs(dy) < 1.0E-7) dy = 0.0;
+        }
+    }
+    out = {std::abs(vec.x) < 1.0E-7 ? 0.0 : vec.x, dy,
+           std::abs(vec.z) < 1.0E-7 ? 0.0 : vec.z};
+    return true;
+}
+
 static Vec3 collide(const Arena& arena, Player& p, const Vec3& vec) {
     AABB box = p.bb;
+    if (vec.lengthSqr() != 0.0) {
+        Vec3 fast;
+        if (flatFloorCollide(box, vec, box.expandTowards(vec.x, vec.y, vec.z), fast))
+            return fast;
+    }
     static thread_local BoxList list;
     arena.getCollidingBoundingBoxes(box.expandTowards(vec.x, vec.y, vec.z), list);
     Vec3 vec32 = vec.lengthSqr() == 0.0 ? vec : collideWithShapes(vec, box, list);
@@ -169,6 +222,15 @@ static bool isAboveGround(const Arena& arena, const Player& p, float f) {
 static Vec3 maybeBackOffFromEdge(const Arena& arena, const Player& p, Vec3 vec) {
     float f = Loadout::STEP_HEIGHT;
     if (vec.y > 0.0 || !p.shiftKeyDown || !isAboveGround(arena, p, f)) return vec;
+    // Every probe below is canFallAtLeast, which asks whether a box under the
+    // feet is free. Standing on the slab inside the disc it never is: the probe
+    // spans y=[minY-f, minY] with minY>=0, so it always meets the slab. All
+    // three loops fail their first condition and vec comes back untouched.
+    // The probes are offset by at most |vec.x|,|vec.z|, so testing the movement
+    // envelope for deep-inside is sufficient to cover every one of them.
+    if (p.bb.minY >= 0.0 &&
+        Arena::deepInsideDisc(p.bb.expandTowards(vec.x, -(double)f, vec.z)))
+        return vec;
     double d = vec.x;
     double d2 = vec.z;
     double d4 = Mth::sign(d) * 0.05;
@@ -189,10 +251,10 @@ static Vec3 maybeBackOffFromEdge(const Arena& arena, const Player& p, Vec3 vec) 
     return {d, vec.y, d2};
 }
 
-static bool isHorizontalCollisionMinor(const Player& p, const Vec3& moved) {
-    float f = p.yaw * DEG_TO_RAD_F;
-    double d = (double)Mth::sin(f);
-    double d2 = (double)Mth::cos(f);
+static bool isHorizontalCollisionMinor(Player& p, const Vec3& moved) {
+    ensureYawTrig(p);
+    double d = (double)p.sinYaw;
+    double d2 = (double)p.cosYaw;
     double d3 = (double)p.xxa * d2 - (double)p.zza * d;
     double d4 = (double)p.zza * d2 + (double)p.xxa * d;
     double d5 = Mth::square(d3) + Mth::square(d4);
@@ -229,20 +291,27 @@ void moveEntity(const Arena& arena, Player& p, Vec3 vec, bool localAuthority) {
         if (bl2) p.motionZ = 0.0;
     }
     if (vec.y != vec32.y) p.motionY = 0.0;
+    // collide() clipped the movement so the box at the current pose intersects
+    // nothing. That is exactly what canFit asks, on a box canFit then shrinks
+    // by 1e-7, so the current pose is proven for the rest of this turn and the
+    // start of the next one.
+    p.fitProven = true;
 }
 
 
-static Vec3 getInputVector(const Vec3& rel, float speed, float yaw) {
+// Facing trig comes from the caller: p.yaw's sin/cos are shared with
+// jumpFromGround and isHorizontalCollisionMinor within the same tick.
+static Vec3 getInputVector(const Vec3& rel, float speed, float sinY, float cosY) {
     double d = rel.lengthSqr();
     if (d < 1.0E-7) return {0, 0, 0};
     Vec3 vec3 = (d > 1.0 ? rel.normalize() : rel).scale((double)speed);
-    float f = Mth::sin(yaw * DEG_TO_RAD_F);
-    float f2 = Mth::cos(yaw * DEG_TO_RAD_F);
-    return {vec3.x * (double)f2 - vec3.z * (double)f, vec3.y,
-            vec3.z * (double)f2 + vec3.x * (double)f};
+    return {vec3.x * (double)cosY - vec3.z * (double)sinY, vec3.y,
+            vec3.z * (double)cosY + vec3.x * (double)sinY};
 }
+
 static void moveRelative(Player& p, float speed, const Vec3& rel) {
-    Vec3 v = getInputVector(rel, speed, p.yaw);
+    ensureYawTrig(p);
+    Vec3 v = getInputVector(rel, speed, p.sinYaw, p.cosYaw);
     p.motionX += v.x; p.motionY += v.y; p.motionZ += v.z;
 }
 
@@ -251,10 +320,20 @@ static float frictionInfluencedSpeed(const Player& p, float friction) {
     return p.sprinting ? 0.025999999f : 0.02f;
 }
 
+// travelInAir only ever passes the grounded branch friction 0.6f, but it
+// arrives through a select so the compiler cannot fold the cube and the
+// division. Splitting the call site lets it: 0.21600002f/0.216f is a constant.
+static float frictionInfluencedSpeedOnGround(const Player& p) {
+    // 0.21600002f / 0.6f^3 is exactly 1.0f in float, and speed * 1.0f == speed
+    // bitwise, so the grounded default-friction case is the identity.
+    return p.speed;
+}
+
 static void travelInAir(const Arena& arena, Player& p, const Vec3& input, bool localAuthority) {
     float f = p.onGround ? 0.6f : 1.0f;
     float f2 = f * 0.91f;
-    moveRelative(p, frictionInfluencedSpeed(p, f), input);
+    moveRelative(p, p.onGround ? frictionInfluencedSpeedOnGround(p)
+                               : frictionInfluencedSpeed(p, f), input);
     moveEntity(arena, p, p.deltaMovement(), localAuthority);
     Vec3 vec32 = p.deltaMovement();
     double d = vec32.y;
@@ -304,15 +383,74 @@ void startSwing(Player& p) {
 static bool canFit(const Arena& arena, const Player& p, Pose pose) {
     return arena.noCollision(makePlayerBB(p.posX, p.posY, p.posZ, pose).deflate(1.0E-7));
 }
+
+// A proven pose implies every pose whose box it contains. All poses share
+// position and width and differ only in height, so the proven pose implies
+// itself and any shorter pose.
+static bool poseImplied(const Player& p, Pose pose) {
+    if (!p.fitProven) return false;
+    return pose == p.pose || (pose == Pose::Crouching && p.pose == Pose::Standing);
+}
+static bool fits(const Arena& arena, const Player& p, Pose pose) {
+    return poseImplied(p, pose) || canFit(arena, p, pose);
+}
 void updatePlayerPose(const Arena& arena, Player& p) {
     Pose desired = p.shiftKeyDown ? Pose::Crouching : Pose::Standing;
-    Pose next = canFit(arena, p, desired) ? desired : Pose::Crouching;
+    Pose next = fits(arena, p, desired) ? desired : Pose::Crouching;
     if (next != p.pose) {
         p.pose = next;
         p.bb = makePlayerBB(p.posX, p.posY, p.posZ, p.pose);
     }
 }
 
+
+// xxa/zza and the forward-impulse flag are a pure function of five booleans:
+// impF and impS are each in {-1,0,1} and sneaking is a bool, so there are
+// exactly 18 reachable outcomes. The source computes them with three square
+// roots and four divisions on every tick. The table is built at load time by
+// running the original expression verbatim, so the stored floats are bit
+// identical to what the arithmetic would have produced -- this is memoisation
+// of a tiny pure function, not a reimplementation of it.
+struct MoveInput {
+    float xxa = 0.0f, zza = 0.0f;
+    bool forwardImpulse = false;
+};
+
+static std::array<MoveInput, 18> makeMoveInputTable() {
+    std::array<MoveInput, 18> t{};
+    for (int fi = -1; fi <= 1; ++fi)
+        for (int si = -1; si <= 1; ++si)
+            for (int sneak = 0; sneak < 2; ++sneak) {
+                float impF = (float)fi;
+                float impS = (float)si;
+                Vec2 moveVector = Vec2(impS, impF).normalized();
+                MoveInput m;
+                m.forwardImpulse = moveVector.y > 1.0E-5f;
+                Vec2 v = moveVector;
+                if (v.lengthSquared() != 0.0f) {
+                    v = v.scale(0.98f);
+                    if (sneak) v = v.scale((float)Loadout::SNEAKING_SPEED);
+                    float len = v.length();
+                    if (len > 0.0f) {
+                        Vec2 unit = v.scale(1.0f / len);
+                        float ax = std::abs(unit.x), ay = std::abs(unit.y);
+                        float ratio = ay > ax ? ax / ay : ay / ax;
+                        float f2 = Mth::sqrt(1.0f + Mth::square(ratio));
+                        float f3 = std::min(len * f2, 1.0f);
+                        v = unit.scale(f3);
+                    }
+                }
+                m.xxa = v.x;
+                m.zza = v.y;
+                t[(size_t)(((fi + 1) * 3 + (si + 1)) * 2 + sneak)] = m;
+            }
+    return t;
+}
+static const std::array<MoveInput, 18> MOVE_INPUT = makeMoveInputTable();
+
+static const MoveInput& moveInput(int impF, int impS, bool sneaking) {
+    return MOVE_INPUT[(size_t)(((impF + 1) * 3 + (impS + 1)) * 2 + (sneaking ? 1 : 0))];
+}
 
 void clientPlayerTick(const Arena& arena, Player& p, const Input& in) {
     if (p.hurtTime > 0) --p.hurtTime;
@@ -323,13 +461,24 @@ void clientPlayerTick(const Arena& arena, Player& p, const Input& in) {
     bool bl2 = p.prevShift;
     bool bl3 = p.prevForwardImpulse;
 
-    p.sneaking = canFit(arena, p, Pose::Crouching) &&
-                 (bl2 || !canFit(arena, p, Pose::Standing));
+    // makePlayerBB builds both poses at the same position and width, differing
+    // only in height, and canFit deflates both by the same 1e-7. The standing
+    // box therefore strictly contains the crouching box, so a standing fit
+    // implies a crouching fit. Testing standing first lets the crouching query
+    // be skipped whenever standing fits -- the common case away from the wall
+    // ring. Same result, one fewer noCollision call.
+    if (bl2) {
+        p.sneaking = fits(arena, p, Pose::Crouching);
+    } else if (fits(arena, p, Pose::Standing)) {
+        p.sneaking = false;  // standing fits => crouching fits => (bl2 || !standing) is false
+    } else {
+        p.sneaking = fits(arena, p, Pose::Crouching);
+    }
 
-    float impF = (in.forward ? 1.0f : 0.0f) - (in.back ? 1.0f : 0.0f);
-    float impS = (in.left ? 1.0f : 0.0f) - (in.right ? 1.0f : 0.0f);
-    Vec2 moveVector = Vec2(impS, impF).normalized();
-    bool newForwardImpulse = moveVector.y > 1.0E-5f;
+    int impF = (in.forward ? 1 : 0) - (in.back ? 1 : 0);
+    int impS = (in.left ? 1 : 0) - (in.right ? 1 : 0);
+    const MoveInput& mv = moveInput(impF, impS, p.sneaking);
+    bool newForwardImpulse = mv.forwardImpulse;
     p.shiftKeyDown = in.sneak;
 
     if (bl2 || in.back) p.sprintTriggerTime = 0;
@@ -351,22 +500,8 @@ void clientPlayerTick(const Arena& arena, Player& p, const Input& in) {
     if (p.jumpTicks > 0) --p.jumpTicks;
     zeroSmallMotion(p);
 
-    Vec2 v = moveVector;
-    if (v.lengthSquared() != 0.0f) {
-        v = v.scale(0.98f);
-        if (p.sneaking) v = v.scale((float)Loadout::SNEAKING_SPEED);
-        float len = v.length();
-        if (len > 0.0f) {
-            Vec2 unit = v.scale(1.0f / len);
-            float ax = std::abs(unit.x), ay = std::abs(unit.y);
-            float ratio = ay > ax ? ax / ay : ay / ax;
-            float f2 = Mth::sqrt(1.0f + Mth::square(ratio));
-            float f3 = std::min(len * f2, 1.0f);
-            v = unit.scale(f3);
-        }
-    }
-    p.xxa = v.x;
-    p.zza = v.y;
+    p.xxa = mv.xxa;
+    p.zza = mv.zza;
     p.jumping = in.jump;
 
     aiStepJump(p);
