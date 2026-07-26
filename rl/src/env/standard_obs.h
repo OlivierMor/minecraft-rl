@@ -6,6 +6,12 @@
 
 namespace rl {
 
+// Ego basis for a player's yaw: sin/cos are shared by every egoFrame call in
+// one observation build instead of being recomputed per call.
+struct EgoBasis {
+    float s, c;
+};
+
 class StandardObs : public ObsBuilder {
 public:
     StandardObs(const Config& cfg, int side);
@@ -23,6 +29,8 @@ public:
 
 private:
     void advance(const mc::Player& me, const mc::RemoteView& op, int tick);
+    void advance(const mc::Player& me, const mc::RemoteView& op, int tick,
+                 const EgoBasis& eb);
 
     float ring_[RING][FRAME] = {};
     int head_ = -1;
