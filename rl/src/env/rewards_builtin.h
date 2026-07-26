@@ -257,6 +257,7 @@ public:
     float step(const mc::Sim& sim, const mc::StepResult& r, int p) override;
     float terminal(const mc::Sim& sim, int p, int winner, bool truncated) override;
     void collectStats(std::vector<std::pair<std::string, double>>& out) override;
+    void collectStatValues(std::vector<double>& out) override;
 
 private:
     struct Part {
@@ -292,6 +293,9 @@ public:
     }
     void collectStats(std::vector<std::pair<std::string, double>>& out) override {
         inner_->collectStats(out);
+    }
+    void collectStatValues(std::vector<double>& out) override {
+        inner_->collectStatValues(out);
     }
     void onUpdate(long update) override { inner_->onUpdate(update); }
 

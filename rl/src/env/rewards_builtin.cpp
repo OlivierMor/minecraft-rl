@@ -361,4 +361,15 @@ void CombinedReward::collectStats(std::vector<std::pair<std::string, double>>& o
     ticks_ = 0;
 }
 
+// VecEnv::rewardStats calls this for every env on every logged row, so it is
+// the hot path: the same drain as collectStats without rebuilding the component
+// names, which VecEnv caches once at startup.
+void CombinedReward::collectStatValues(std::vector<double>& out) {
+    for (auto& p : parts_) {
+        out.push_back(ticks_ > 0 ? p.sum / (double)ticks_ : 0.0);
+        p.sum = 0;
+    }
+    ticks_ = 0;
+}
+
 }
